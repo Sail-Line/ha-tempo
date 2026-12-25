@@ -19,14 +19,38 @@ TOKEN = "TON_TOKEN"
 SOURCE_STAT_ID = "linky:TON_PRM" 
 CALENDAR_ID = "calendar.rte_tempo_calendrier"
 
-
-# Tarifs tempo au 1 Aout 2025
-PRIX = {
-    'bleu_hc': 0.1232, 'bleu_hp': 0.1494, 
-    'blanc_hc': 0.1391, 'blanc_hp': 0.1730,
-    'rouge_hc': 0.1460, 'rouge_hp': 0.6468
-}
-PRIX_ABO_MOIS = 19.49
+# --- CONFIGURATION DES TARIFS (HISTORIQUE) ---
+# Le script prendra toujours le tarif dont la 'date_debut' est <= à la date traitée.
+# Tu peux ajouter les futurs tarifs ici en avance.
+HISTORIQUE_TARIFS = [
+    {
+        "date_debut": "2025-08-01",  # Tarifs au 01/08/2025
+        "abo_mois": 19.49,           # Prix de l'abonnement mensuel
+        "prix": {
+            'bleu_hc': 0.1232, 'bleu_hp': 0.1494, 
+            'blanc_hc': 0.1391, 'blanc_hp': 0.1730,
+            'rouge_hc': 0.1460, 'rouge_hp': 0.6468
+        }
+    },
+    {
+        "date_debut": "2026-02-01",  # Tarifs au 01/02/2026
+        "abo_mois": 19.38,           
+        "prix": {
+            'bleu_hc': 0.1325, 'bleu_hp': 0.1612,
+            'blanc_hc': 0.1499, 'blanc_hp': 0.1871,
+            'rouge_hc': 0.1575, 'rouge_hp': 0.7060
+        }
+    },
+    {
+        "date_debut": "2026-08-01",  # Tarifs au 01/08/2026
+        "abo_mois": 19.70,           
+        "prix": {
+            'bleu_hc': 0.1356, 'bleu_hp': 0.1654,
+            'blanc_hc': 0.1536, 'blanc_hp': 0.1921,
+            'rouge_hc': 0.1615, 'rouge_hp': 0.7295
+        }
+    }
+]
 
 SENSORS = {
     'conso_bleu_hc':  ("linky_tempo:bleu_hc",  "input_number.linky_conso_bleu_hc"),
@@ -47,6 +71,21 @@ SENSORS = {
 
 # ==================== FONCTIONS ====================
 
+def get_tarifs_for_date(date_ref):
+    """Retourne l'objet tarif applicable pour une date donnée."""
+    # Convertir en string YYYY-MM-DD pour comparaison facile
+    date_str = date_ref.strftime("%Y-%m-%d")
+    
+    # On trie l'historique par date décroissante (du plus récent au plus vieux)
+    sorted_history = sorted(HISTORIQUE_TARIFS, key=lambda x: x['date_debut'], reverse=True)
+    
+    for tarif in sorted_history:
+        if date_str >= tarif['date_debut']:
+            return tarif
+            
+    # Fallback au plus vieux si aucun trouvé (ne devrait pas arriver si config ok)
+    return sorted_history[-1]
+
 def load_state():
     if os.path.exists(STATE_FILE):
         try:
@@ -54,7 +93,6 @@ def load_state():
                 data = json.load(f)
                 last_date = datetime.fromisoformat(data['last_processed_date'])
                 if last_date.tzinfo is None: last_date = last_date.replace(tzinfo=timezone.utc)
-                # Migration auto pour ajouter conso_abo si manquant
                 acc = data['accumulators']
                 if 'conso_abo' not in acc: acc['conso_abo'] = 0.0
                 return acc, last_date, set(data.get('processed_days_abo', []))
@@ -124,9 +162,17 @@ def main():
 
     try:
         ws = websocket.create_connection(HA_WS_URL)
-        ws.recv(); ws.send(json.dumps({"type": "auth", "access_token": TOKEN}))
-        if json.loads(ws.recv()).get("type") != "auth_ok": return
-    except Exception: return
+        ws.recv()
+        ws.send(json.dumps({"type": "auth", "access_token": TOKEN}))
+        auth_res = json.loads(ws.recv())
+        if auth_res.get("type") != "auth_ok":
+            print(f"❌ Échec auth : {auth_res}")
+            return
+    except Exception as e:
+        print(f"❌ Erreur connexion WebSocket : {e}")
+        return
+
+
 
     # Récupération Données
     all_stats = []
@@ -164,12 +210,18 @@ def main():
     except: tz_paris = timezone(timedelta(hours=1))
         
     new_last_processed = last_processed_date
-    print(f"⚙️ Calcul des tarifs pour {len(all_stats)} points (Conv Wh->kWh)...")
+    print(f"⚙️ Calcul des tarifs pour {len(all_stats)} points (Gestion historique prix)...")
 
     for i, pt in enumerate(all_stats):
         ts_utc = datetime.fromtimestamp(pt['start']/1000, tz=timezone.utc)
         ts_local = ts_utc.astimezone(tz_paris)
         if ts_utc > new_last_processed: new_last_processed = ts_utc
+
+        # --- RECUPERATION DU BON TARIF POUR CE JOUR ---
+        tarifs_du_jour = get_tarifs_for_date(ts_local)
+        prix_abo_mois_actuel = tarifs_du_jour.get('abo_mois', 0.0)
+        grille_prix_actuelle = tarifs_du_jour.get('prix', {})
+        # ---------------------------------------------
 
         change_raw = 0.0
         if pt.get('change') is not None: 
@@ -177,12 +229,10 @@ def main():
         elif i > 0: 
             change_raw = pt.get('sum', 0) - all_stats[i-1].get('sum', 0)
         
-        # Division par 1000 car la source est en Wh
         change_kwh = change_raw / 1000.0
         
         if change_kwh < 0: change_kwh = 0
         if change_kwh > 20: change_kwh = 0 
-        # -------------------------------------------
 
         iso_ts = ts_utc.isoformat().replace("+00:00", "Z")
 
@@ -190,7 +240,8 @@ def main():
         day_key = ts_local.strftime("%Y-%m-%d")
         if day_key not in processed_days_abo:
             days_in_month = calendar.monthrange(ts_local.year, ts_local.month)[1]
-            accumulators['cout_abo'] += (PRIX_ABO_MOIS / days_in_month)
+            # Utilisation du prix abo dynamique
+            accumulators['cout_abo'] += (prix_abo_mois_actuel / days_in_month)
             stats_buffers['cout_abo'].append({"start_iso": iso_ts, "sum": accumulators['cout_abo']})
             stats_buffers['conso_abo'].append({"start_iso": iso_ts, "sum": 0.0})
             processed_days_abo.add(day_key)
@@ -199,7 +250,8 @@ def main():
         k_conso, k_cout = f"conso_{color}_{mode}", f"cout_{color}_{mode}"
         
         accumulators[k_conso] += change_kwh
-        accumulators[k_cout] += (change_kwh * PRIX.get(f"{color}_{mode}", 0))
+        # Utilisation du prix kWh dynamique
+        accumulators[k_cout] += (change_kwh * grille_prix_actuelle.get(f"{color}_{mode}", 0))
         
         stats_buffers[k_conso].append({"start_iso": iso_ts, "sum": accumulators[k_conso]})
         stats_buffers[k_cout].append({"start_iso": iso_ts, "sum": accumulators[k_cout]})
@@ -213,7 +265,6 @@ def main():
         source_domain = stat_id.split(':')[0]
         
         if not buffer:
-            # Force création pour les jours rouges vides
             buffer = [{"start_iso": START_DATE_ORIGIN.isoformat().replace("+00:00", "Z"), "sum": 0.0, "state": 0.0}]
 
         for i in range(0, len(buffer), 1000):
@@ -245,3 +296,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
